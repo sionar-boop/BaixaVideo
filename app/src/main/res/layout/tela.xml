@@ -58,21 +58,28 @@
                 android:text="Colar" />
         </LinearLayout>
 
-        <TextView style="@style/Rotulo" android:text="Qualidade" />
+        <TextView style="@style/Rotulo" android:text="O que baixar" />
 
-        <RadioGroup
-            android:id="@+id/qualidade"
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:checkedButton="@+id/q_melhor"
             android:orientation="horizontal">
 
-            <RadioButton android:id="@id/q_melhor" style="@style/Opcao" android:text="Melhor" />
+            <RadioButton android:id="@+id/q_melhor" style="@style/Opcao" android:checked="true" android:text="Melhor" />
             <RadioButton android:id="@+id/q_1080" style="@style/Opcao" android:text="1080p" />
             <RadioButton android:id="@+id/q_720" style="@style/Opcao" android:text="720p" />
-            <RadioButton android:id="@+id/q_480" style="@style/Opcao" android:text="480p" />
-            <RadioButton android:id="@+id/q_mp3" style="@style/Opcao" android:layout_marginEnd="0dp" android:text="MP3" />
-        </RadioGroup>
+            <RadioButton android:id="@+id/q_480" style="@style/Opcao" android:layout_marginEnd="0dp" android:text="480p" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="horizontal">
+
+            <RadioButton android:id="@+id/q_mp3" style="@style/Opcao" android:text="Só MP3" />
+            <RadioButton android:id="@+id/q_imagem" style="@style/Opcao" android:layout_marginEnd="0dp" android:text="Só imagem" />
+        </LinearLayout>
 
         <CheckBox
             android:id="@+id/borrar"
@@ -120,6 +127,13 @@
             style="@style/Botao"
             android:layout_marginTop="28dp"
             android:text="Baixar" />
+
+        <Button
+            android:id="@+id/converter"
+            style="@style/Leve"
+            android:layout_width="match_parent"
+            android:layout_marginTop="10dp"
+            android:text="Converter vídeo do celular em MP3" />
 
         <TextView
             android:id="@+id/mensagem"

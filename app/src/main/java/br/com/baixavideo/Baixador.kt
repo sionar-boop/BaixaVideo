@@ -13,12 +13,14 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import org.json.JSONObject
 import java.io.File
@@ -30,7 +32,21 @@ import java.util.concurrent.TimeUnit
 class Resultado(val uri: Uri, val tipo: String, val titulo: String, val aviso: String)
 
 /** Um vídeo encontrado no link. [posicao] começa em 1. */
-class Achado(val posicao: Int, val titulo: String, val segundos: Int)
+class Achado(
+    val posicao: Int,
+    val titulo: String,
+    val segundos: Int,
+    /** Endereço da miniatura do site. */
+    val miniatura: String? = null,
+    /** Endereço direto do vídeo, para tirar um quadro quando não há miniatura. */
+    val video: String? = null,
+    val origem: String? = null,
+    /** Preenchido só quando o link leva a uma imagem, e não a um vídeo. */
+    val imagem: String? = null,
+)
+
+/** Erro com texto já pronto para mostrar na tela. */
+class ErroClaro(mensagem: String) : IOException(mensagem)
 
 /** Faz o trabalho todo: baixa, passa para MP4, põe a capa e guarda na galeria. */
 class Baixador(private val ctx: Context) {
@@ -42,12 +58,32 @@ class Baixador(private val ctx: Context) {
     }
 
     /** Lista os vídeos do link sem baixar nada. */
-    fun procurar(url: String): List<Achado> {
+    fun procurar(url: String, qualidade: String): List<Achado> {
+        if (qualidade != "imagem") return procurarVideos(url, false)
+        val daPagina = try {
+            Internet.imagemDe(url)
+        } catch (e: Exception) {
+            null
+        }
+        // Link direto de uma imagem: não precisa procurar mais nada.
+        if (daPagina != null && daPagina.imagem == url) return listOf(daPagina)
+        val achados = try {
+            procurarVideos(url, true).filter { it.miniatura != null }
+        } catch (e: YoutubeDLException) {
+            if (daPagina == null) throw e
+            emptyList()
+        }
+        if (achados.isNotEmpty()) return achados
+        return listOf(daPagina ?: throw ErroClaro("Não achei nenhuma imagem nesse link."))
+    }
+
+    private fun procurarVideos(url: String, aceitarSemVideo: Boolean): List<Achado> {
         preparar()
         val p = YoutubeDLRequest(url)
         p.addOption("--no-playlist")
         p.addOption("--flat-playlist")
         p.addOption("--playlist-items", "1:$MAXIMO")
+        if (aceitarSemVideo) p.addOption("--ignore-no-formats-error")
         p.addOption("--dump-single-json")
         val saida = YoutubeDL.getInstance().execute(
             request = p, processId = null, redirectErrorStream = false, callback = null,
@@ -60,10 +96,7 @@ class Baixador(private val ctx: Context) {
         avisar("Preparando…", -1)
         preparar()
 
-        val pasta = File(ctx.cacheDir, "baixando")
-        pasta.deleteRecursively()
-        pasta.mkdirs()
-        try {
+        return naPasta { pasta ->
             avisar("Procurando o vídeo…", -1)
             YoutubeDL.getInstance().execute(
                 request = pedido(url, posicao, qualidade, pasta),
@@ -78,11 +111,7 @@ class Baixador(private val ctx: Context) {
             }
             var arquivo = pasta.listFiles()?.filter { it.isFile && it.extension != "part" }?.maxByOrNull { it.length() }
                 ?: throw IOException("Unsupported URL")
-            if (nome.isNotEmpty()) {
-                val novo = File(pasta, nome + "." + arquivo.extension)
-                if (arquivo.renameTo(novo)) arquivo = novo
-            }
-            val titulo = arquivo.nameWithoutExtension
+            arquivo = renomear(arquivo, nome)
 
             if (qualidade != "mp3" && arquivo.extension.lowercase() != "mp4") {
                 avisar("Convertendo para MP4…", -1)
@@ -100,14 +129,120 @@ class Baixador(private val ctx: Context) {
                 if (!colocarCapa(arquivo, capa)) aviso = juntar(aviso, "Não consegui colocar a capa neste.")
             }
             avisar("Guardando na galeria…", -1)
-            val (uri, tipo) = guardar(arquivo)
-            return Resultado(uri, tipo, titulo, aviso)
+            entregar(arquivo, aviso)
+        }
+    }
+
+    private fun juntar(a: String, b: String) = listOf(a, b).filter { it.isNotEmpty() }.joinToString("\n")
+
+    /** Baixa só a imagem do link. */
+    fun baixarImagem(url: String, posicao: Int, direta: String?, nome: String, avisar: (String, Int) -> Unit): Resultado {
+        avisar("Baixando a imagem…", -1)
+        return naPasta { pasta ->
+            val arquivo = if (direta != null) {
+                Internet.baixarImagem(direta, pasta)
+            } else {
+                preparar()
+                val p = YoutubeDLRequest(url)
+                p.addOption("--no-playlist")
+                p.addOption("--playlist-items", posicao.toString())
+                p.addOption("--ignore-no-formats-error")
+                p.addOption("--skip-download")
+                p.addOption("--write-thumbnail")
+                p.addOption("--no-write-playlist-metafiles")
+                p.addOption("--convert-thumbnails", "jpg")
+                p.addOption("--windows-filenames")
+                p.addOption("-o", pasta.absolutePath + "/%(title).60B.%(ext)s")
+                YoutubeDL.getInstance().execute(request = p, processId = null, redirectErrorStream = false, callback = null)
+                pasta.listFiles()?.filter { it.isFile }?.maxByOrNull { it.length() }
+                    ?: throw ErroClaro("Não achei nenhuma imagem nesse link.")
+            }
+            entregar(renomear(arquivo, nome), "")
+        }
+    }
+
+    /** Tira o som de um vídeo que já está no celular e guarda em MP3. */
+    fun converter(video: Uri, nome: String, avisar: (String, Int) -> Unit): Resultado {
+        avisar("Abrindo o vídeo…", -1)
+        FFmpeg.getInstance().init(ctx)
+        YoutubeDL.getInstance().init(ctx)
+        return naPasta { pasta ->
+            val copia = File(pasta, "original")
+            val entrada = ctx.contentResolver.openInputStream(video) ?: throw ErroClaro("Não consegui abrir esse vídeo.")
+            entrada.use { e -> copia.outputStream().use { e.copyTo(it) } }
+            val leitor = MediaMetadataRetriever()
+            val ms = try {
+                leitor.setDataSource(copia.path)
+                if (leitor.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) != "yes") {
+                    throw ErroClaro("Esse vídeo não tem som para converter.")
+                }
+                leitor.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull() ?: 0
+            } catch (e: RuntimeException) {
+                throw ErroClaro("Não consegui abrir esse vídeo.")
+            } finally {
+                leitor.release()
+            }
+            val mp3 = File(pasta, nome.ifEmpty { "Audio" } + ".mp3")
+            val ok = ffmpeg(
+                "-progress", "pipe:1", "-i", copia.path, "-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "192k", mp3.path,
+                aoLer = progresso("Convertendo para MP3", ms, avisar),
+            )
+            if (!ok) throw ErroClaro("Não consegui converter esse vídeo.")
+            val capa = arquivoCapa(ctx)
+            val aviso = if (capa.isFile && !colocarCapa(mp3, capa)) "Não consegui colocar a capa neste." else ""
+            entregar(mp3, aviso)
+        }
+    }
+
+    fun nomeDe(uri: Uri): String {
+        val nome = try {
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null }
+        } catch (e: Exception) {
+            null
+        }
+        return nome.orEmpty().substringBeforeLast('.')
+    }
+
+    /** Um quadro do vídeo direto da internet, sem baixar o vídeo todo. */
+    fun quadroDe(video: String, origem: String?): Bitmap? {
+        val foto = File.createTempFile("quadro", ".jpg", ctx.cacheDir)
+        val antes = if (origem != null) arrayOf("-headers", "Referer: $origem\r\n") else emptyArray()
+        try {
+            for (segundo in listOf("1", "0")) {
+                val ok = ffmpeg(
+                    "-rw_timeout", "15000000", *antes, "-ss", segundo, "-i", video,
+                    "-frames:v", "1", "-vf", "scale=480:-2", "-update", "1", foto.path,
+                )
+                if (ok && foto.length() > 0) return BitmapFactory.decodeFile(foto.path)
+            }
+            return null
+        } finally {
+            foto.delete()
+        }
+    }
+
+    private fun naPasta(fazer: (File) -> Resultado): Resultado {
+        val pasta = File(ctx.cacheDir, "baixando")
+        pasta.deleteRecursively()
+        pasta.mkdirs()
+        try {
+            return fazer(pasta)
         } finally {
             pasta.deleteRecursively()
         }
     }
 
-    private fun juntar(a: String, b: String) = listOf(a, b).filter { it.isNotEmpty() }.joinToString("\n")
+    private fun renomear(arquivo: File, nome: String): File {
+        if (nome.isEmpty()) return arquivo
+        val novo = File(arquivo.parentFile, nome + "." + arquivo.extension)
+        return if (arquivo.renameTo(novo)) novo else arquivo
+    }
+
+    private fun entregar(arquivo: File, aviso: String): Resultado {
+        val (uri, tipo) = guardar(arquivo)
+        return Resultado(uri, tipo, arquivo.nameWithoutExtension, aviso)
+    }
 
     private fun pedido(url: String, posicao: Int, qualidade: String, pasta: File): YoutubeDLRequest {
         val p = YoutubeDLRequest(url)
@@ -407,14 +542,18 @@ class Baixador(private val ctx: Context) {
             "mp3" -> "audio/mpeg"
             "webm" -> "video/webm"
             "mkv" -> "video/x-matroska"
+            "jpg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
             else -> "video/mp4"
         }
-        val colecao = if (audio) {
-            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        } else {
-            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val disco = MediaStore.VOLUME_EXTERNAL_PRIMARY
+        val (colecao, raiz) = when {
+            audio -> MediaStore.Audio.Media.getContentUri(disco) to Environment.DIRECTORY_MUSIC
+            tipo.startsWith("image/") -> MediaStore.Images.Media.getContentUri(disco) to Environment.DIRECTORY_PICTURES
+            else -> MediaStore.Video.Media.getContentUri(disco) to Environment.DIRECTORY_MOVIES
         }
-        val raiz = if (audio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
         val dados = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, arquivo.name)
             put(MediaStore.MediaColumns.MIME_TYPE, tipo)
@@ -447,11 +586,31 @@ class Baixador(private val ctx: Context) {
                 posicao,
                 if (o.isNull("title")) "Vídeo $posicao" else o.getString("title"),
                 if (o.isNull("duration")) 0 else o.optDouble("duration", 0.0).toInt(),
+                miniatura = miniatura(o),
+                video = videoDireto(o),
+                origem = o.optJSONObject("http_headers")?.optString("Referer")?.ifEmpty { null },
             )
             val lista = raiz.optJSONArray("entries") ?: return listOf(achado(raiz, 1))
             val achados = (0 until lista.length()).mapNotNull { i -> lista.optJSONObject(i)?.let { achado(it, i + 1) } }
             if (achados.isEmpty()) throw IOException("Unsupported URL")
             return achados
+        }
+
+        /** A menor miniatura que ainda fica nítida; as listas vêm da pior para a melhor. */
+        private fun miniatura(o: JSONObject): String? {
+            val lista = o.optJSONArray("thumbnails")
+            val itens = (0 until (lista?.length() ?: 0)).mapNotNull { lista?.optJSONObject(it) }
+                .filter { it.optString("url").startsWith("http") }
+            val boa = itens.filter { it.optInt("width") >= 320 }.minByOrNull { it.optInt("width") } ?: itens.lastOrNull()
+            if (boa != null) return boa.getString("url")
+            return if (o.isNull("thumbnail")) null else o.optString("thumbnail").ifEmpty { null }
+        }
+
+        private fun videoDireto(o: JSONObject): String? {
+            val lista = o.optJSONArray("formats") ?: return null
+            return (0 until lista.length()).mapNotNull { lista.optJSONObject(it) }
+                .firstOrNull { it.optString("vcodec") != "none" && it.optString("url").startsWith("http") }
+                ?.getString("url")
         }
 
         /** Tira o que não pode em nome de arquivo. */
@@ -462,6 +621,7 @@ class Baixador(private val ctx: Context) {
 
         fun explicarErro(e: Throwable): String {
             val tudo = e.message.orEmpty()
+            if (e is ErroClaro) return tudo
             val texto = tudo.lines().lastOrNull { it.startsWith("ERROR:") }?.removePrefix("ERROR:")?.trim() ?: tudo.trim()
             val t = texto.lowercase()
             fun tem(vararg p: String) = p.any { it in t }

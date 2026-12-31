@@ -28,23 +28,30 @@ class BaixarService : Service() {
         val url = intent?.getStringExtra("url")
         val posicoes = intent?.getIntArrayExtra("posicoes")
         val nome = intent?.getStringExtra("nome").orEmpty()
+        val imagem = intent?.getStringExtra("imagem")
+        val converter = intent?.data
         val borrar = intent?.getBooleanExtra("borrar", false) ?: false
         val qualidade = intent?.getStringExtra("qualidade")
-        if (url == null || qualidade == null || posicoes == null) {
+        if (converter != null) {
+            if (!rodando) {
+                rodando = true
+                thread { trabalhar { pronto(Baixador(applicationContext).converter(converter, nome, ::andamento)) } }
+            }
+        } else if (url == null || qualidade == null || posicoes == null) {
             stopSelf()
         } else if (!rodando) {
             rodando = true
-            thread { trabalhar(url, posicoes, nome, qualidade, borrar) }
+            thread { trabalhar { baixarTodos(url, posicoes, nome, qualidade, borrar, imagem) } }
         }
         return START_NOT_STICKY
     }
 
-    private fun trabalhar(url: String, posicoes: IntArray, nome: String, qualidade: String, borrar: Boolean) {
+    private fun trabalhar(tarefa: () -> Estado) {
         val acordado = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "baixavideo:download")
         acordado.acquire(TimeUnit.HOURS.toMillis(4))
         val fim = try {
-            baixarTodos(url, posicoes, nome, qualidade, borrar)
+            tarefa()
         } catch (e: Throwable) {
             Estado(Baixador.explicarErro(e), erro = true)
         } finally {
@@ -59,14 +66,31 @@ class BaixarService : Service() {
         }
     }
 
-    private fun baixarTodos(url: String, posicoes: IntArray, nome: String, qualidade: String, borrar: Boolean): Estado {
+    private fun pronto(r: Resultado) =
+        Estado(juntarLinhas("Pronto: ${r.titulo}", r.aviso), arquivo = r.uri, tipo = r.tipo)
+
+    private fun juntarLinhas(vararg linhas: String) = linhas.filter { it.isNotEmpty() }.joinToString("\n")
+
+    private fun baixarTodos(
+        url: String,
+        posicoes: IntArray,
+        nome: String,
+        qualidade: String,
+        borrar: Boolean,
+        imagem: String?,
+    ): Estado {
         val baixador = Baixador(applicationContext)
         val prontos = mutableListOf<Resultado>()
         var falha: Exception? = null
         posicoes.forEachIndexed { i, posicao ->
-            val antes = if (posicoes.size > 1) "Vídeo ${i + 1} de ${posicoes.size}: " else ""
+            val antes = if (posicoes.size > 1) "${i + 1} de ${posicoes.size}: " else ""
             try {
-                prontos += baixador.baixar(url, posicao, nome, qualidade, borrar) { msg, pct -> andamento(antes + msg, pct) }
+                val avisar = { msg: String, pct: Int -> andamento(antes + msg, pct) }
+                prontos += if (qualidade == "imagem") {
+                    baixador.baixarImagem(url, posicao, imagem, nome, avisar)
+                } else {
+                    baixador.baixar(url, posicao, nome, qualidade, borrar, avisar)
+                }
             } catch (e: Exception) {
                 falha = e
             }
@@ -75,7 +99,7 @@ class BaixarService : Service() {
         if (prontos.isEmpty()) throw erro ?: IllegalStateException("Nada para baixar")
         val ultimo = prontos.last()
         val linhas = mutableListOf(
-            if (posicoes.size == 1) "Pronto: ${ultimo.titulo}" else "Prontos: ${prontos.size} de ${posicoes.size} vídeos, na galeria.",
+            if (posicoes.size == 1) "Pronto: ${ultimo.titulo}" else "Prontos: ${prontos.size} de ${posicoes.size}, guardados no celular.",
         )
         linhas += prontos.map { it.aviso }.filter { it.isNotEmpty() }.distinct()
         if (erro != null) linhas += Baixador.explicarErro(erro)
