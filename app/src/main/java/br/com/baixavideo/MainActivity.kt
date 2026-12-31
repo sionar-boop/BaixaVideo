@@ -2,6 +2,7 @@ package br.com.baixavideo
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.ClipboardManager
 import android.content.Intent
@@ -15,6 +16,7 @@ import android.view.View
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.ProgressBar
 import android.widget.RadioGroup
@@ -97,8 +99,82 @@ class MainActivity : Activity() {
             R.id.q_mp3 -> "mp3"
             else -> "melhor"
         }
+        Estado.atual = Estado("Procurando o vídeo…", ocupado = true)
+        thread {
+            try {
+                val achados = Baixador(applicationContext).procurar(url)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) {
+                        Estado.atual = Estado()
+                    } else if (achados.size == 1) {
+                        pedirNome(url, achados[0], q)
+                    } else {
+                        escolherVideos(url, achados, q)
+                    }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread { Estado.atual = Estado(Baixador.explicarErro(e), erro = true) }
+            }
+        }
+    }
+
+    private fun escolherVideos(url: String, achados: List<Achado>, q: String) {
+        val nomes = achados.map { a ->
+            val tempo = if (a.segundos > 0) " (%d:%02d)".format(a.segundos / 60, a.segundos % 60) else ""
+            "${a.posicao}. ${a.titulo}$tempo"
+        }
+        val marcados = BooleanArray(achados.size)
+        AlertDialog.Builder(this)
+            .setTitle("Quais vídeos baixar?")
+            .setMultiChoiceItems(nomes.toTypedArray(), marcados) { _, i, sim -> marcados[i] = sim }
+            .setPositiveButton("Continuar") { _, _ ->
+                val escolhidos = achados.filterIndexed { i, _ -> marcados[i] }
+                when (escolhidos.size) {
+                    0 -> {
+                        Estado.atual = Estado()
+                        avisar("Marque pelo menos um vídeo.")
+                    }
+                    1 -> pedirNome(url, escolhidos[0], q)
+                    else -> comecar(url, escolhidos.map { it.posicao }, "", q)
+                }
+            }
+            .setNegativeButton("Cancelar") { d, _ -> d.cancel() }
+            .setOnCancelListener { Estado.atual = Estado() }
+            .show()
+    }
+
+    private fun pedirNome(url: String, achado: Achado, q: String) {
+        val campo = EditText(this).apply {
+            setText(Baixador.limparNome(achado.titulo))
+            setSingleLine()
+            setSelectAllOnFocus(true)
+            contentDescription = "Nome do arquivo"
+        }
+        val margem = (20 * resources.displayMetrics.density).toInt()
+        val caixa = FrameLayout(this).apply {
+            setPadding(margem, margem / 2, margem, 0)
+            addView(campo)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Nome do arquivo")
+            .setView(caixa)
+            .setPositiveButton("Baixar") { _, _ ->
+                comecar(url, listOf(achado.posicao), Baixador.limparNome(campo.text.toString()), q)
+            }
+            .setNegativeButton("Cancelar") { d, _ -> d.cancel() }
+            .setOnCancelListener { Estado.atual = Estado() }
+            .show()
+    }
+
+    private fun comecar(url: String, posicoes: List<Int>, nome: String, q: String) {
         Estado.atual = Estado("Preparando…", ocupado = true)
-        startForegroundService(Intent(this, BaixarService::class.java).putExtra("url", url).putExtra("qualidade", q))
+        startForegroundService(
+            Intent(this, BaixarService::class.java)
+                .putExtra("url", url)
+                .putExtra("posicoes", posicoes.toIntArray())
+                .putExtra("nome", nome)
+                .putExtra("qualidade", q),
+        )
     }
 
     private fun mostrar(e: Estado) {

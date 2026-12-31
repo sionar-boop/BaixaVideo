@@ -26,32 +26,24 @@ class BaixarService : Service() {
         avisos.createNotificationChannel(NotificationChannel(CANAL, "Downloads", NotificationManager.IMPORTANCE_LOW))
         startForeground(1, notificacao("Preparando…", -1, true), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         val url = intent?.getStringExtra("url")
+        val posicoes = intent?.getIntArrayExtra("posicoes")
+        val nome = intent?.getStringExtra("nome").orEmpty()
         val qualidade = intent?.getStringExtra("qualidade")
-        if (url == null || qualidade == null) {
+        if (url == null || qualidade == null || posicoes == null) {
             stopSelf()
         } else if (!rodando) {
             rodando = true
-            thread { trabalhar(url, qualidade) }
+            thread { trabalhar(url, posicoes, nome, qualidade) }
         }
         return START_NOT_STICKY
     }
 
-    private fun trabalhar(url: String, qualidade: String) {
+    private fun trabalhar(url: String, posicoes: IntArray, nome: String, qualidade: String) {
         val acordado = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "baixavideo:download")
-        acordado.acquire(TimeUnit.HOURS.toMillis(2))
+        acordado.acquire(TimeUnit.HOURS.toMillis(4))
         val fim = try {
-            val r = Baixador(applicationContext).baixar(url, qualidade) { msg, pct ->
-                if (msg != ultimoAviso) {
-                    ultimoAviso = msg
-                    principal.post {
-                        Estado.atual = Estado(msg, ocupado = true, progresso = pct)
-                        avisos.notify(1, notificacao(msg, pct, true))
-                    }
-                }
-            }
-            val extra = if (r.semCapa) "\nNão consegui colocar a capa neste." else ""
-            Estado("Pronto: ${r.titulo}$extra", arquivo = r.uri, tipo = r.tipo)
+            baixarTodos(url, posicoes, nome, qualidade)
         } catch (e: Throwable) {
             Estado(Baixador.explicarErro(e), erro = true)
         } finally {
@@ -63,6 +55,43 @@ class BaixarService : Service() {
             stopForeground(STOP_FOREGROUND_REMOVE)
             avisos.notify(2, notificacao(fim.mensagem, -1, false))
             stopSelf()
+        }
+    }
+
+    private fun baixarTodos(url: String, posicoes: IntArray, nome: String, qualidade: String): Estado {
+        val baixador = Baixador(applicationContext)
+        val prontos = mutableListOf<Resultado>()
+        var falha: Exception? = null
+        posicoes.forEachIndexed { i, posicao ->
+            val antes = if (posicoes.size > 1) "Vídeo ${i + 1} de ${posicoes.size}: " else ""
+            try {
+                prontos += baixador.baixar(url, posicao, nome, qualidade) { msg, pct -> andamento(antes + msg, pct) }
+            } catch (e: Exception) {
+                falha = e
+            }
+        }
+        val erro = falha
+        if (prontos.isEmpty()) throw erro ?: IllegalStateException("Nada para baixar")
+        val ultimo = prontos.last()
+        val linhas = mutableListOf(
+            if (posicoes.size == 1) "Pronto: ${ultimo.titulo}" else "Prontos: ${prontos.size} de ${posicoes.size} vídeos, na galeria.",
+        )
+        linhas += prontos.map { it.aviso }.filter { it.isNotEmpty() }.distinct()
+        if (erro != null) linhas += Baixador.explicarErro(erro)
+        val unico = posicoes.size == 1
+        return Estado(
+            linhas.joinToString("\n"),
+            arquivo = if (unico) ultimo.uri else null,
+            tipo = ultimo.tipo,
+        )
+    }
+
+    private fun andamento(msg: String, pct: Int) {
+        if (msg == ultimoAviso) return
+        ultimoAviso = msg
+        principal.post {
+            Estado.atual = Estado(msg, ocupado = true, progresso = pct)
+            avisos.notify(1, notificacao(msg, pct, true))
         }
     }
 
