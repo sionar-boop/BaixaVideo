@@ -28,22 +28,23 @@ class BaixarService : Service() {
         val url = intent?.getStringExtra("url")
         val posicoes = intent?.getIntArrayExtra("posicoes")
         val nome = intent?.getStringExtra("nome").orEmpty()
+        val borrar = intent?.getBooleanExtra("borrar", false) ?: false
         val qualidade = intent?.getStringExtra("qualidade")
         if (url == null || qualidade == null || posicoes == null) {
             stopSelf()
         } else if (!rodando) {
             rodando = true
-            thread { trabalhar(url, posicoes, nome, qualidade) }
+            thread { trabalhar(url, posicoes, nome, qualidade, borrar) }
         }
         return START_NOT_STICKY
     }
 
-    private fun trabalhar(url: String, posicoes: IntArray, nome: String, qualidade: String) {
+    private fun trabalhar(url: String, posicoes: IntArray, nome: String, qualidade: String, borrar: Boolean) {
         val acordado = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "baixavideo:download")
         acordado.acquire(TimeUnit.HOURS.toMillis(4))
         val fim = try {
-            baixarTodos(url, posicoes, nome, qualidade)
+            baixarTodos(url, posicoes, nome, qualidade, borrar)
         } catch (e: Throwable) {
             Estado(Baixador.explicarErro(e), erro = true)
         } finally {
@@ -58,14 +59,14 @@ class BaixarService : Service() {
         }
     }
 
-    private fun baixarTodos(url: String, posicoes: IntArray, nome: String, qualidade: String): Estado {
+    private fun baixarTodos(url: String, posicoes: IntArray, nome: String, qualidade: String, borrar: Boolean): Estado {
         val baixador = Baixador(applicationContext)
         val prontos = mutableListOf<Resultado>()
         var falha: Exception? = null
         posicoes.forEachIndexed { i, posicao ->
             val antes = if (posicoes.size > 1) "Vídeo ${i + 1} de ${posicoes.size}: " else ""
             try {
-                prontos += baixador.baixar(url, posicao, nome, qualidade) { msg, pct -> andamento(antes + msg, pct) }
+                prontos += baixador.baixar(url, posicao, nome, qualidade, borrar) { msg, pct -> andamento(antes + msg, pct) }
             } catch (e: Exception) {
                 falha = e
             }

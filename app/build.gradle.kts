@@ -45,4 +45,6 @@ dependencies {
     val ytdl = "0.18.1"
     implementation("io.github.junkfood02.youtubedl-android:library:$ytdl")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$ytdl")
+    // Acha rostos no próprio celular, sem internet.
+    implementation("com.google.mlkit:face-detection:16.1.7")
 }

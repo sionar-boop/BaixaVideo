@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.view.View
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -173,7 +174,8 @@ class MainActivity : Activity() {
                 .putExtra("url", url)
                 .putExtra("posicoes", posicoes.toIntArray())
                 .putExtra("nome", nome)
-                .putExtra("qualidade", q),
+                .putExtra("qualidade", q)
+                .putExtra("borrar", findViewById<CheckBox>(R.id.borrar).isChecked),
         )
     }
 

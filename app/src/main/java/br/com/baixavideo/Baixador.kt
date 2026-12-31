@@ -8,16 +8,23 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 
 class Resultado(val uri: Uri, val tipo: String, val titulo: String, val aviso: String)
@@ -49,7 +56,7 @@ class Baixador(private val ctx: Context) {
     }
 
     /** [nome] vazio mantém o título original. */
-    fun baixar(url: String, posicao: Int, nome: String, qualidade: String, avisar: (String, Int) -> Unit): Resultado {
+    fun baixar(url: String, posicao: Int, nome: String, qualidade: String, borrar: Boolean, avisar: (String, Int) -> Unit): Resultado {
         avisar("Preparando…", -1)
         preparar()
 
@@ -82,11 +89,15 @@ class Baixador(private val ctx: Context) {
                 arquivo = virarMp4(arquivo)
             }
             var aviso = ""
+            if (borrar && qualidade != "mp3") {
+                avisar("Procurando rostos…", -1)
+                if (!borrarRostos(arquivo, avisar)) aviso = "Não achei nenhum rosto para borrar."
+            }
             val capa = arquivoCapa(ctx)
             if (capa.isFile) {
                 avisar("Colocando a capa…", -1)
-                if (qualidade != "mp3") aviso = capaNoPrimeiroQuadro(arquivo, capa, avisar)
-                if (!colocarCapa(arquivo, capa)) aviso = "Não consegui colocar a capa neste."
+                if (qualidade != "mp3") aviso = juntar(aviso, capaNaAbertura(arquivo, capa, avisar))
+                if (!colocarCapa(arquivo, capa)) aviso = juntar(aviso, "Não consegui colocar a capa neste.")
             }
             avisar("Guardando na galeria…", -1)
             val (uri, tipo) = guardar(arquivo)
@@ -95,6 +106,8 @@ class Baixador(private val ctx: Context) {
             pasta.deleteRecursively()
         }
     }
+
+    private fun juntar(a: String, b: String) = listOf(a, b).filter { it.isNotEmpty() }.joinToString("\n")
 
     private fun pedido(url: String, posicao: Int, qualidade: String, pasta: File): YoutubeDLRequest {
         val p = YoutubeDLRequest(url)
@@ -131,15 +144,18 @@ class Baixador(private val ctx: Context) {
         }
     }
 
-    private fun ffmpeg(vararg args: String, aoLer: ((String) -> Unit)? = null): Boolean {
+    private fun processo(vararg args: String): ProcessBuilder {
         val bin = ctx.applicationInfo.nativeLibraryDir
         val pacotes = File(ctx.noBackupFilesDir, "youtubedl-android/packages").absolutePath
         val pb = ProcessBuilder(listOf("$bin/libffmpeg.so", "-v", "error", "-nostdin", "-y") + args)
-            .redirectErrorStream(true)
         pb.environment()["LD_LIBRARY_PATH"] = "$pacotes/python/usr/lib:$pacotes/ffmpeg/usr/lib"
         pb.environment()["TMPDIR"] = ctx.cacheDir.absolutePath
+        return pb
+    }
+
+    private fun ffmpeg(vararg args: String, aoLer: ((String) -> Unit)? = null): Boolean {
         return try {
-            val proc = pb.start()
+            val proc = processo(*args).redirectErrorStream(true).start()
             // Ler tudo também evita que o processo trave com a saída cheia.
             proc.inputStream.bufferedReader().forEachLine { aoLer?.invoke(it) }
             proc.waitFor() == 0
@@ -161,54 +177,187 @@ class Baixador(private val ctx: Context) {
         return de
     }
 
+    private class Medida(val largura: Int, val altura: Int, val ms: Int, val temAudio: Boolean)
+
+    private fun medir(arquivo: File): Medida {
+        val leitor = MediaMetadataRetriever()
+        try {
+            leitor.setDataSource(arquivo.path)
+            fun ler(chave: Int) = leitor.extractMetadata(chave)?.toIntOrNull() ?: 0
+            val l = ler(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH) / 2 * 2
+            val a = ler(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT) / 2 * 2
+            if (l == 0 || a == 0) throw IOException("Não consegui ler o vídeo.")
+            val virado = ler(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION) % 180 != 0
+            return Medida(
+                if (virado) a else l,
+                if (virado) l else a,
+                ler(MediaMetadataRetriever.METADATA_KEY_DURATION),
+                leitor.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes",
+            )
+        } finally {
+            leitor.release()
+        }
+    }
+
+    /** Transforma as linhas de -progress do ffmpeg em porcentagem. */
+    private fun progresso(texto: String, ms: Int, avisar: (String, Int) -> Unit): (String) -> Unit = { linha ->
+        val us = linha.substringAfter("out_time_us=", "").toLongOrNull()
+        if (us != null && ms > 0) {
+            val pct = (us / 10 / ms).toInt().coerceIn(0, 99)
+            avisar("$texto $pct%", pct)
+        }
+    }
+
     /**
-     * Galerias mostram um quadro do vídeo, não a capa gravada no arquivo. Aqui a capa vira o
-     * primeiro quadro, com qualidade alta: o Android escolhe o maior dos primeiros quadros-chave
-     * como miniatura. É preciso recodificar, por isso vídeos longos ficam de fora.
+     * Pastas e galerias mostram um quadro do vídeo, não a capa gravada no arquivo. O Android usa
+     * como miniatura o quadro-chave mais pesado entre os 20 primeiros. Por isso a capa entra como
+     * uma abertura curta em que todo quadro é chave: os 20 primeiros são sempre a capa.
+     * É preciso recodificar, então vídeos longos ficam de fora.
      * Devolve um aviso para a tela, ou vazio se deu certo.
      */
-    private fun capaNoPrimeiroQuadro(arquivo: File, capa: File, avisar: (String, Int) -> Unit): String {
-        val falhou = "Este pode ficar sem a capa na galeria."
+    private fun capaNaAbertura(arquivo: File, capa: File, avisar: (String, Int) -> Unit): String {
+        val falhou = "Este pode ficar sem a capa nas pastas."
         val quadro = File(ctx.cacheDir, "quadro.png")
         val temp = File(ctx.cacheDir, "comquadro.mp4")
         try {
-            val leitor = MediaMetadataRetriever()
-            val (tamanho, ms) = try {
-                leitor.setDataSource(arquivo.path)
-                fun ler(chave: Int) = leitor.extractMetadata(chave)?.toIntOrNull() ?: 0
-                val l = ler(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                val a = ler(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                val deitado = ler(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION) % 180 != 0
-                (if (deitado) a to l else l to a) to ler(MediaMetadataRetriever.METADATA_KEY_DURATION)
-            } finally {
-                leitor.release()
+            val m = medir(arquivo)
+            if (m.ms > LIMITE_MS) return "Vídeo com mais de 20 minutos: a capa pode não aparecer nas pastas."
+            desenharQuadro(capa, m.largura, m.altura, quadro)
+            val som = if (m.temAudio) {
+                arrayOf("-map", "0:a:0", "-af", "adelay=$ABERTURA_MS:all=1", "-c:a", "aac", "-b:a", "192k")
+            } else {
+                emptyArray()
             }
-            if (ms > LIMITE_MS) return "Vídeo com mais de 20 minutos: a capa pode não aparecer na galeria."
-            val largura = tamanho.first / 2 * 2
-            val altura = tamanho.second / 2 * 2
-            if (largura == 0 || altura == 0) return falhou
-            desenharQuadro(capa, largura, altura, quadro)
-
             val ok = ffmpeg(
-                "-progress", "pipe:1", "-i", arquivo.path, "-i", quadro.path,
+                "-progress", "pipe:1", "-i", arquivo.path,
+                "-loop", "1", "-framerate", "30", "-t", "${ABERTURA_MS / 1000.0}", "-i", quadro.path,
                 "-filter_complex",
-                "[0:v:0]crop=trunc(iw/2)*2:trunc(ih/2)*2[v];[v][1:v]overlay=0:0:enable='eq(n,0)',format=yuv420p[s]",
-                "-map", "[s]", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-                "-force_key_frames", "expr:lte(n,1)", "-x264-params", "zones=0,0,q=1",
-                "-c:a", "copy", "-movflags", "+faststart", temp.path,
-            ) { linha ->
-                val us = linha.substringAfter("out_time_us=", "").toLongOrNull()
-                if (us != null && ms > 0) {
-                    val pct = (us / 10 / ms).toInt().coerceIn(0, 99)
-                    avisar("Colocando a capa $pct%", pct)
-                }
-            }
+                "[1:v]format=yuv420p,setsar=1[c];[0:v:0]crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setsar=1[v];" +
+                    "[c][v]concat=n=2:v=1:a=0[s]",
+                "-map", "[s]", *som, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                "-force_key_frames", "expr:lte(t,${ABERTURA_MS / 1000.0})",
+                "-video_track_timescale", "90000", "-movflags", "+faststart", temp.path,
+                aoLer = progresso("Colocando a capa", m.ms + ABERTURA_MS, avisar),
+            )
             return if (ok && temp.renameTo(arquivo)) "" else falhou
         } catch (e: Exception) {
             return falhou
         } finally {
             quadro.delete()
             temp.delete()
+        }
+    }
+
+    /**
+     * Borra todos os rostos encontrados. Procura rostos 10 vezes por segundo, monta uma máscara
+     * em preto e branco e mistura o vídeo com uma cópia bem borrada dele onde a máscara é branca.
+     * Se falhar, lança erro: o vídeo nunca é guardado como se estivesse borrado.
+     * Devolve false quando nenhum rosto foi achado.
+     */
+    private fun borrarRostos(arquivo: File, avisar: (String, Int) -> Unit): Boolean {
+        val m = medir(arquivo)
+        if (m.ms > LIMITE_MS) throw IOException("para borrar rostos, o vídeo precisa ter até 20 minutos.")
+        val k = minOf(1f, 640f / maxOf(m.largura, m.altura))
+        val l = maxOf(2, (m.largura * k).toInt() / 2 * 2)
+        val a = maxOf(2, (m.altura * k).toInt() / 2 * 2)
+        val rostos = acharRostos(arquivo, l, a, m.ms, avisar)
+        if (rostos.all { it.isEmpty() }) return false
+
+        val mascara = File(ctx.cacheDir, "mascara.gray")
+        val temp = File(ctx.cacheDir, "borrado.mp4")
+        try {
+            val ml = l / 4
+            val ma = a / 4
+            desenharMascara(rostos, ml, ma, mascara)
+            val baixa = maxOf(2, 32 * m.altura / m.largura)
+            val tamanho = "${m.largura}:${m.altura}"
+            val ok = ffmpeg(
+                "-progress", "pipe:1", "-i", arquivo.path,
+                "-f", "rawvideo", "-pix_fmt", "gray", "-video_size", "${ml}x$ma", "-framerate", "$POR_SEGUNDO", "-i", mascara.path,
+                "-filter_complex",
+                "[0:v:0]scale=$tamanho,format=gbrp,split[n][x];" +
+                    "[x]scale=32:$baixa:flags=area,scale=$tamanho:flags=bilinear[b];" +
+                    "[1:v]scale=$tamanho:flags=bilinear,format=gbrp[k];" +
+                    "[n][b][k]maskedmerge,format=yuv420p[s]",
+                "-map", "[s]", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                "-c:a", "copy", temp.path,
+                aoLer = progresso("Borrando os rostos", m.ms, avisar),
+            )
+            if (!ok || !temp.renameTo(arquivo)) throw IOException("não consegui borrar os rostos deste vídeo.")
+            return true
+        } finally {
+            mascara.delete()
+            temp.delete()
+        }
+    }
+
+    /** Para cada amostra do vídeo, os rostos achados, em coordenadas de 0 a 1. */
+    private fun acharRostos(arquivo: File, l: Int, a: Int, ms: Int, avisar: (String, Int) -> Unit): List<List<RectF>> {
+        val detector = FaceDetection.getClient(
+            FaceDetectorOptions.Builder()
+                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+                .setMinFaceSize(0.05f)
+                .build(),
+        )
+        val proc = processo("-i", arquivo.path, "-an", "-vf", "fps=$POR_SEGUNDO,scale=$l:$a", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1")
+            .redirectError(File("/dev/null"))
+            .start()
+        val total = maxOf(1, ms * POR_SEGUNDO / 1000)
+        val achados = mutableListOf<List<RectF>>()
+        val bytes = ByteArray(l * a * 4)
+        val foto = Bitmap.createBitmap(l, a, Bitmap.Config.ARGB_8888)
+        try {
+            proc.inputStream.buffered().use { entrada ->
+                while (lerTudo(entrada, bytes)) {
+                    foto.copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
+                    val rostos = Tasks.await(detector.process(InputImage.fromBitmap(foto, 0)))
+                    achados += rostos.map {
+                        val c = it.boundingBox
+                        RectF(c.left / l.toFloat(), c.top / a.toFloat(), c.right / l.toFloat(), c.bottom / a.toFloat())
+                    }
+                    val pct = (achados.size * 100 / total).coerceIn(0, 99)
+                    avisar("Procurando rostos $pct%", pct)
+                }
+            }
+            if (proc.waitFor() != 0 || achados.isEmpty()) throw IOException("não consegui procurar rostos neste vídeo.")
+        } finally {
+            proc.destroy()
+            detector.close()
+        }
+        return achados
+    }
+
+    private fun lerTudo(entrada: InputStream, bytes: ByteArray): Boolean {
+        var lidos = 0
+        while (lidos < bytes.size) {
+            val n = entrada.read(bytes, lidos, bytes.size - lidos)
+            if (n < 0) return false
+            lidos += n
+        }
+        return true
+    }
+
+    private fun desenharMascara(rostos: List<List<RectF>>, l: Int, a: Int, para: File) {
+        val foto = Bitmap.createBitmap(l, a, Bitmap.Config.ARGB_8888)
+        val tela = Canvas(foto)
+        val branco = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        val pontos = IntArray(l * a)
+        val linha = ByteArray(l * a)
+        para.outputStream().buffered().use { saida ->
+            for (i in rostos.indices) {
+                tela.drawColor(Color.BLACK)
+                // Junta os vizinhos: cobre o movimento e os instantes em que o rosto não foi achado.
+                for (j in maxOf(0, i - FOLGA)..minOf(rostos.lastIndex, i + FOLGA)) {
+                    for (r in rostos[j]) {
+                        val dx = r.width() * 0.3f
+                        val dy = r.height() * 0.3f
+                        tela.drawOval((r.left - dx) * l, (r.top - dy) * a, (r.right + dx) * l, (r.bottom + dy) * a, branco)
+                    }
+                }
+                foto.getPixels(pontos, 0, l, 0, 0, l, a)
+                for (p in pontos.indices) linha[p] = pontos[p].toByte()
+                saida.write(linha)
+            }
         }
     }
 
@@ -287,6 +436,9 @@ class Baixador(private val ctx: Context) {
 
     companion object {
         private const val MAXIMO = 100
+        private const val ABERTURA_MS = 1200
+        private const val POR_SEGUNDO = 10
+        private const val FOLGA = 3
         private const val LIMITE_MS = 20 * 60 * 1000
 
         fun lerAchados(json: String): List<Achado> {

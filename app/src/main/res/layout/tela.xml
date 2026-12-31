@@ -74,7 +74,18 @@
             <RadioButton android:id="@+id/q_mp3" style="@style/Opcao" android:layout_marginEnd="0dp" android:text="MP3" />
         </RadioGroup>
 
-        <TextView style="@style/Rotulo" android:text="Capa de todos os vídeos" />
+        <CheckBox
+            android:id="@+id/borrar"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:minHeight="48dp"
+            android:paddingStart="8dp"
+            android:text="Borrar todos os rostos"
+            android:textColor="@color/texto"
+            android:textSize="16sp" />
+
+        <TextView style="@style/Rotulo" android:layout_marginTop="16dp" android:text="Capa de todos os vídeos" />
 
         <LinearLayout
             android:layout_width="match_parent"
