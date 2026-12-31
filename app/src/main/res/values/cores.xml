@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="fundo">#EEF2EF</color>
+    <color name="texto">#14241C</color>
+    <color name="fraco">#53655B</color>
+    <color name="linha">#B9C7BE</color>
+    <color name="campo">#FFFFFF</color>
+    <color name="cor">#0B6B43</color>
+    <color name="sobre">#FFFFFF</color>
+    <color name="erro">#A52A1C</color>
+    <bool name="barraClara">true</bool>
+</resources>
